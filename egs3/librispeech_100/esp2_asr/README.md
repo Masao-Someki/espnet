@@ -122,6 +122,34 @@ export OMNIIO_DUMP_ROOT=/path/to/omniio_dump   # default: dump/omniio
 export LIBRISPEECH=/path/to/LibriSpeech        # only if the dump is not built yet
 ```
 
+## Muon + AdamW optimizer (E-Branchformer)
+
+`conf/tuning/training_e_branchformer_muon.yaml` inherits `training_e_branchformer.yaml`
+and replaces only the optimizer; splits, model, `WarmupLR` (15000 warmup steps), batch
+settings and the 200-epoch budget are unchanged. The seed is unset upstream and stays unset.
+
+- Optimizer: `espnet3.components.optimizers.muon_adamw.MuonAdamW` (`torch.optim.Muon` +
+  `torch.optim.AdamW`, torch >= 2.9). `optimizer.named_parameters: true` makes the trainer
+  pass `(name, parameter)` pairs.
+- Muon: trainable 2D matrices under `encoder.encoders.*` / `decoder.decoders.*`, excluding
+  `pos_bias_u/v`. AdamW: everything else (input embedding/subsampling, token embedding,
+  CTC and output heads, norms, biases, conv kernels). The partition is checked to be
+  exhaustive and non-overlapping; violations raise `ValueError`.
+- LR: Muon uses `adjust_lr_fn: match_rms_adamw`, so Muon lr = `lr * muon_lr_scale`
+  (0.002 * 1.0), the same peak lr as the Adam baseline, under the shared scheduler.
+  lr, `muon_lr_scale` and weight decay (1e-6) are untuned starting values.
+- CPU checks only (no GPU or full training run has been done with this config):
+
+  ```bash
+  pytest -o addopts="" test/espnet3/components/optimizers test/espnet3/components/modeling
+  ```
+
+  On the real model this gives 204 Muon tensors (32.2M parameters) and 459 AdamW tensors
+  (6.2M). A 3-step CPU run on random data gave finite losses and updated both sets
+  (the `linear_k.bias` tensors have zero gradient by softmax shift invariance).
+- Not validated: convergence, WER, GPU/bf16-mixed behaviour, multi-GPU, checkpoint resume
+  inside the Lightning trainer.
+
 ## Results
 
 ### E-Branchformer
