@@ -712,10 +712,14 @@ class ESPnetLightningModule(lightning.LightningModule):
                 getattr(self.config, "schedulers", None) is None
             ), "Mixture of `scheduler` and `schedulers` is not allowed."
 
-            params = filter(lambda p: p.requires_grad, self.parameters())
-            optimizer = instantiate(
-                OmegaConf.to_container(self.config.optimizer, resolve=True), params
-            )
+            optimizer_cfg = OmegaConf.to_container(self.config.optimizer, resolve=True)
+            # Optional: hand the optimizer ``(name, parameter)`` pairs instead of
+            # bare tensors (needed by name-aware optimizers such as MuonAdamW).
+            if optimizer_cfg.pop("named_parameters", False):
+                params = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
+            else:
+                params = filter(lambda p: p.requires_grad, self.parameters())
+            optimizer = instantiate(optimizer_cfg, params)
             scheduler = instantiate(
                 OmegaConf.to_container(self.config.scheduler, resolve=True),
                 optimizer=optimizer,

@@ -1,0 +1,45 @@
+##########################################################
+#     TRAINING SETTING: E-BRANCHFORMER, MUON + ADAMW      #
+##########################################################
+# training_e_branchformer.yaml with ONLY the optimizer replaced. Data splits,
+# tokenizer, model, augmentation, seed (unset upstream, so unset here),
+# scheduler (WarmupLR, warmup_steps 15000), batch size, gradient accumulation,
+# gradient clipping, precision and 200-epoch budget are all inherited
+# unchanged from the base recipe config.
+#
+# Optimizer: espnet3.components.optimizers.muon_adamw.MuonAdamW
+#   Muon  (torch.optim.Muon): 2D weight matrices inside encoder.encoders.* and
+#                             decoder.decoders.* (excluding relative-position
+#                             biases pos_bias_u/v).
+#   AdamW (torch.optim.AdamW): every other trainable parameter (input
+#                             embeddings/subsampling, decoder token embedding,
+#                             CTC head, decoder output head, norms, biases,
+#                             conv kernels, pos_bias_*).
+# `named_parameters: true` makes ESPnetLightningModule pass (name, param) pairs.
+#
+# LR scaling: Muon uses adjust_lr_fn=match_rms_adamw, which rescales Muon's
+# update to AdamW's RMS (0.2*sqrt(max(rows, cols))), so Muon lr = lr *
+# muon_lr_scale = 0.002 (same peak lr as the base recipe's Adam). The shared
+# WarmupLR scheduler multiplies both parameter sets by the same factor.
+# lr / muon_lr_scale / weight decay here are UNTUNED first values, not results.
+defaults:
+  - training_e_branchformer
+  - _self_
+
+optimizer:
+  _target_: espnet3.components.optimizers.muon_adamw.MuonAdamW
+  named_parameters: true
+  lr: 0.002
+  muon_lr_scale: 1.0
+  weight_decay: 0.000001
+  muon_weight_decay: 0.000001
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  momentum: 0.95
+  nesterov: true
+  ns_steps: 5
+  adjust_lr_fn: match_rms_adamw
+  muon_include:
+    - '(^|\.)(encoder\.encoders|decoder\.decoders)\.'
+  muon_exclude:
+    - 'pos_bias'
