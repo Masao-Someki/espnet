@@ -25,6 +25,7 @@ def _request(**changes):
         context_files={},
         allowed_actions=[],
         output_schema={},
+        write_access="unrestricted",
     )
     values.update(changes)
     return AgentRequest(**values)
@@ -194,3 +195,32 @@ def test_claude_provider_reports_a_failed_stream(tmp_path, events, message):
     parsed = _provider({"provider": "claude"}).parse(_lines(*events), tmp_path / "o")
 
     assert message in parsed.error
+
+
+def test_read_only_request_restricts_tools_and_denies_writers():
+    """A default (read-only) request exposes no write or shell tool."""
+    argv = _build(_request(write_access="read_only")).argv
+
+    tools = argv[argv.index("--tools") + 1].split(",")
+    assert "Write" not in tools and "Edit" not in tools and "Bash" not in tools
+    denied = argv[argv.index("--disallowedTools") + 1 :]
+    assert {"Write", "Edit", "Bash"} <= set(denied)
+
+
+def test_default_request_is_read_only_and_ignores_allowed_tools_config():
+    """The AgentRequest default is read-only; config cannot re-add Bash."""
+    request = AgentRequest(
+        task="t",
+        objective="",
+        knowledge="",
+        repo_context="",
+        trial_history_csv="",
+        latest_metrics={},
+        context_files={},
+        allowed_actions=["file_write"],
+        output_schema={},
+    )
+    argv = _build(request, allowed_tools=["Bash"]).argv
+
+    assert request.write_access == "read_only"
+    assert "Bash" not in argv[argv.index("--tools") + 1].split(",")

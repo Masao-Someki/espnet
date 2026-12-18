@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import json
+
 from omegaconf import OmegaConf
 
 from espnet3.bin.atlas.core.models import AgentRequest, StageResult
+from espnet3.bin.atlas.core.patches import (
+    PATCH_INSTRUCTIONS,
+    PATCH_SCHEMA,
+    PatchError,
+    apply_optional_patches,
+)
 from espnet3.bin.atlas.core.utils import (
     apply_dotted_patch,
     convert_pairs_to_dict,
@@ -121,11 +129,18 @@ class DebugTrialStage(BaseStage):
             knowledge = knowledge_path.read_text(encoding="utf-8")
 
         code_edit_cfg = getattr(context.config.atlas, "code_edit", None)
-        allow_pixi = bool(getattr(code_edit_cfg, "allow_pixi", True))
-
-        allowed_actions = ["file_write"]
-        if allow_pixi:
-            allowed_actions.append("pixi_add")
+        allowed_dirs = list(getattr(code_edit_cfg, "allowed_dirs", None) or ["."])
+        # Read-only agent: source edits come back as patches (see run()).
+        allowed_actions = ["read_only", "patch_output"]
+        schema = load_schema("debug")
+        schema["properties"]["patches"] = PATCH_SCHEMA
+        schema["required"] = [*schema["required"], "patches"]
+        logs = {
+            **logs,
+            "patch_output_instructions": PATCH_INSTRUCTIONS,
+            "patch_root": str(context.recipe_dir),
+            "patch_allowed_dirs": json.dumps(allowed_dirs),
+        }
 
         return AgentRequest(
             task="debug",
@@ -136,7 +151,7 @@ class DebugTrialStage(BaseStage):
             latest_metrics=trial.metrics,
             context_files=logs,
             allowed_actions=allowed_actions,
-            output_schema=load_schema("debug"),
+            output_schema=schema,
         )
 
     def run(self, context) -> StageResult:
@@ -187,6 +202,27 @@ class DebugTrialStage(BaseStage):
             )
 
         structured = dict(response.structured or {})
+        code_edit_cfg = getattr(context.config.atlas, "code_edit", None)
+        allowed_dirs = list(getattr(code_edit_cfg, "allowed_dirs", None) or ["."])
+        try:
+            applied = apply_optional_patches(
+                context.recipe_dir, allowed_dirs, structured.get("patches", "")
+            )
+        except PatchError as exc:
+            return StageResult(
+                status="continue",
+                message=(
+                    f"Debug patches rejected (nothing written): {exc}; "
+                    + (
+                        "retrying the same trial without a fix."
+                        if retry_available
+                        else "the trial attempt limit was reached."
+                    )
+                ),
+                next_node="run_trial" if retry_available else "reflect",
+                payload={"trial_id": trial.trial_id},
+            )
+        structured["files_modified"] = applied
         config_patches = structured["config_patches"]
         _runtime_keys = frozenset(
             {"exp_dir", "stats_dir", "recipe_dir", "data_dir", "exp_tag"}

@@ -122,16 +122,19 @@ class CodexProvider(Provider):
         command.append("--json")
         if options.skip_git_repo_check:
             command.append("--skip-git-repo-check")
-        if options.sandbox:
+        sandbox = options.sandbox
+        if request.write_access != "unrestricted":
+            sandbox = "read-only"
+        if sandbox:
             if request.resume_thread_id:
-                if options.sandbox == "danger-full-access":
+                if sandbox == "danger-full-access":
                     command.append("--dangerously-bypass-approvals-and-sandbox")
                 else:
                     command.extend(
-                        ["-c", f"sandbox_mode={_format_toml_value(options.sandbox)}"]
+                        ["-c", f"sandbox_mode={_format_toml_value(sandbox)}"]
                     )
             else:
-                command.extend(["--sandbox", options.sandbox])
+                command.extend(["--sandbox", sandbox])
         if options.model:
             command.extend(["--model", options.model])
         for key, value in OmegaConf.to_container(options.config).items():

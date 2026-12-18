@@ -15,6 +15,9 @@ from espnet3.bin.atlas.agents.providers import (
 )
 from espnet3.bin.atlas.core.models import AgentRequest
 
+READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
+WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash")
+
 
 class ClaudeProvider(Provider):
     """Call ``claude --print`` and read its streaming-JSON output."""
@@ -60,6 +63,9 @@ class ClaudeProvider(Provider):
             command.extend(["--json-schema", json.dumps(request.output_schema)])
         if request.resume_thread_id:
             command.extend(["--resume", request.resume_thread_id])
+        if request.write_access != "unrestricted":
+            command.extend(["--tools", ",".join(READ_ONLY_TOOLS)])
+            command.extend(["--disallowedTools", *WRITE_TOOLS])
         if request.allowed_actions == ["respond_only"]:
             command.extend(
                 [

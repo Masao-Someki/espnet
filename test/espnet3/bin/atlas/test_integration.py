@@ -195,3 +195,104 @@ def test_invalid_agent_response_is_recorded_as_a_failed_node_run(tmp_path, monke
     assert "violated its schema" in result["message"]
     failure_file = study_dir / "node_runs" / node_run["run_id"] / ".stage_failure.json"
     assert json.loads(failure_file.read_text(encoding="utf-8"))["status"] == "failure"
+
+
+_STUB_CLAUDE = """#!{python}
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["STUB_ARGV"], "w") as f:
+    json.dump(argv, f)
+payload = {{
+    "status": "terminal",
+    "message": "ok",
+    "report": "# R\\n",
+    "summary": "s",
+    "patches": os.environ["STUB_PATCHES"],
+}}
+print(json.dumps({{"type": "system", "session_id": "stub"}}))
+print(json.dumps({{"type": "result", "is_error": False, "structured_output": payload}}))
+"""
+
+
+def _run_stub_claude_study(tmp_path, monkeypatch, patches, tick_only=False):
+    """Run init + run through the real CLI, CliAgent and a stub ``claude`` binary."""
+    import stat
+    import sys
+
+    recipe_dir, config_path = _write_skill_study(tmp_path)
+    stub = tmp_path / "claude"
+    stub.write_text(_STUB_CLAUDE.format(python=sys.executable), encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            "    provider: codex\n",
+            f"    provider: claude\n    claude:\n      executable: {stub}\n",
+        ),
+        encoding="utf-8",
+    )
+    graph = recipe_dir / "graph.yaml"
+    graph.write_text(
+        graph.read_text(encoding="utf-8").replace(
+            "    skill: dummy_analysis\n",
+            "    skill: dummy_analysis\n    allowed_actions: [file_write]\n",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STUB_ARGV", str(tmp_path / "argv.json"))
+    monkeypatch.setenv("STUB_PATCHES", patches)
+    study_dir = recipe_dir / "exp/atlas/integration-study"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["espnet3", "atlas", "init", "--recipe-dir", str(recipe_dir)]
+        + ["--config", str(config_path)],
+    )
+    run_cli()
+    if tick_only:
+        command._load_runtime(study_dir, recipe_dir).tick()
+        return recipe_dir, study_dir
+    monkeypatch.setattr(
+        "sys.argv",
+        ["espnet3", "atlas", "run", "--study-dir", str(study_dir)]
+        + ["--recipe-dir", str(recipe_dir), "--poll-interval", "0.01"],
+    )
+    run_cli()
+    return recipe_dir, study_dir
+
+
+def test_cli_real_agent_subprocess_is_read_only_and_patches_are_applied(
+    tmp_path, monkeypatch
+):
+    patches = (
+        '<file path="reports/extra.md">\n--- /dev/null\n+++ b/reports/extra.md\n'
+        "@@ -0,0 +1 @@\n+hello\n</file>\n"
+    )
+    recipe_dir, study_dir = _run_stub_claude_study(tmp_path, monkeypatch, patches)
+
+    argv = json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))
+    tools = argv[argv.index("--tools") + 1].split(",")
+    assert "Write" not in tools and "Edit" not in tools and "Bash" not in tools
+    # Experiment-only scope: the patch lands in the study dir, not the recipe.
+    assert (study_dir / "reports/extra.md").read_text(encoding="utf-8") == "hello\n"
+    assert not (recipe_dir / "reports").exists()
+    assert StateStore(study_dir).get_study("integration-study").status == "completed"
+
+
+def test_cli_real_agent_out_of_scope_patch_is_rejected_and_nothing_is_written(
+    tmp_path, monkeypatch
+):
+    patches = (
+        '<file path="reports/extra.md">\n--- /dev/null\n+++ b/reports/extra.md\n'
+        "@@ -0,0 +1 @@\n+hello\n</file>\n"
+        '<file path="../recipe_escape.md">\n--- /dev/null\n+++ b/../recipe_escape.md\n'
+        "@@ -0,0 +1 @@\n+bad\n</file>\n"
+    )
+    recipe_dir, study_dir = _run_stub_claude_study(
+        tmp_path, monkeypatch, patches, tick_only=True
+    )
+
+    assert not (study_dir / "reports/extra.md").exists()
+    assert not (study_dir.parent / "recipe_escape.md").exists()
+    assert not (study_dir / "reports/analysis.md").exists()
+    (node_run,) = StateStore(study_dir).list_node_runs("integration-study")
+    assert node_run["result_status"] == "failure"
+    assert "nothing written" in json.loads(node_run["result_payload_json"])["message"]

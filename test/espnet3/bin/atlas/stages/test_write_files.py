@@ -85,29 +85,6 @@ def test_parse_file_blocks_extracts_paths_and_contents_in_order():
     assert write_files.parse_file_blocks("no blocks") == []
 
 
-def test_is_allowed_accepts_only_paths_inside_allowed_dirs(tmp_path):
-    allowed = ["src", "tests/unit"]
-    assert write_files._is_allowed("src/m.py", allowed, recipe_dir=tmp_path)
-    assert write_files._is_allowed("src/deep/m.py", allowed, recipe_dir=tmp_path)
-    assert write_files._is_allowed("tests/unit/t.py", allowed, recipe_dir=tmp_path)
-    assert write_files._is_allowed("src", allowed, recipe_dir=tmp_path)
-    assert not write_files._is_allowed("other/m.py", allowed, recipe_dir=tmp_path)
-    assert not write_files._is_allowed("srcx/m.py", allowed, recipe_dir=tmp_path)
-    assert not write_files._is_allowed("tests/t.py", allowed, recipe_dir=tmp_path)
-    assert not write_files._is_allowed(
-        "src/../conf/training.yaml", allowed, recipe_dir=tmp_path
-    )
-    assert not write_files._is_allowed("/etc/passwd", allowed, recipe_dir=tmp_path)
-
-    (tmp_path / "src").mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (tmp_path / "src" / "escape").symlink_to(outside)
-    assert not write_files._is_allowed(
-        "src/escape/evil.py", allowed, recipe_dir=tmp_path
-    )
-
-
 def test_read_files_renders_blocks_and_skips_pycache_and_binary(tmp_path):
     (tmp_path / "src" / "__pycache__").mkdir(parents=True)
     (tmp_path / "src" / "__pycache__" / "m.pyc").write_text("x")
@@ -270,27 +247,57 @@ def _write_context(tmp_path, agent, **code_edit):
     return context
 
 
-def test_write_files_without_allowed_dirs_is_a_no_op(tmp_path):
-    agent = _ScriptedAgent(_ok(""))
+def _modify(path, old, new):
+    return (
+        f'<file path="{path}">\n--- a/{path}\n+++ b/{path}\n'
+        f"@@ -1 +1 @@\n-{old}\n+{new}\n</file>\n"
+    )
+
+
+def _create(path, text):
+    return (
+        f'<file path="{path}">\n--- /dev/null\n+++ b/{path}\n'
+        f"@@ -0,0 +1 @@\n+{text}\n</file>\n"
+    )
+
+
+def test_write_files_without_allowed_dirs_defaults_to_the_recipe_only(tmp_path):
+    output = _create("src/new.py", "ok") + _create("../escape.py", "bad")
+    agent = _ScriptedAgent(_ok(output))
     context = _write_context(tmp_path, agent)
 
     result = WriteFilesStage().run(context)
 
-    assert result.status == "success"
-    assert "not configured" in result.message
-    assert agent.request is None
+    assert result.status == "failure"
+    assert not (tmp_path / "escape.py").exists()
+    assert not (context.recipe_dir / "src" / "new.py").exists()
+
+    good = _ScriptedAgent(_ok(_create("anywhere/ok.py", "x = 1")))
+    context = _write_context(tmp_path, good)
+    assert WriteFilesStage().run(context).status == "success"
+    assert (context.recipe_dir / "anywhere" / "ok.py").read_text() == "x = 1\n"
 
 
-def test_write_files_applies_allowed_blocks_and_backs_up_overwritten_files(tmp_path):
+def test_write_files_agent_is_read_only(tmp_path):
+    agent = _ScriptedAgent(_ok("nothing"))
+    context = _write_context(tmp_path, agent, allowed_dirs=["src"])
+
+    WriteFilesStage().run(context)
+
+    assert agent.request.write_access == "read_only"
+    assert "file_write" not in agent.request.allowed_actions
+
+
+def test_write_files_applies_a_multi_patch_batch(tmp_path):
     output = (
-        '<file path="src/model.py">\nNEW\n</file>\n'
-        '<file path="src/new.py">\nfresh\n</file>\n'
-        '<file path="evil/x.py">\nbad\n</file>\nsummary'
+        _modify("src/model.py", "OLD", "NEW")
+        + _create("src/new.py", "fresh")
+        + "summary"
     )
     agent = _ScriptedAgent(_ok(output))
     context = _write_context(tmp_path, agent, allowed_dirs=["src"])
     (context.recipe_dir / "src").mkdir()
-    (context.recipe_dir / "src" / "model.py").write_text("OLD", encoding="utf-8")
+    (context.recipe_dir / "src" / "model.py").write_text("OLD\n", encoding="utf-8")
     (context.study_dir / "knowledge").mkdir()
     (context.study_dir / "knowledge" / "knowledge_pack.md").write_text("KNOW")
 
@@ -298,21 +305,45 @@ def test_write_files_applies_allowed_blocks_and_backs_up_overwritten_files(tmp_p
 
     assert result.status == "success"
     assert result.payload["written"] == ["src/model.py", "src/new.py"]
-    assert (context.recipe_dir / "src" / "model.py").read_text() == "NEW"
-    assert (context.recipe_dir / "src" / "new.py").read_text() == "fresh"
-    assert not (context.recipe_dir / "evil").exists()
+    assert (context.recipe_dir / "src" / "model.py").read_text() == "NEW\n"
+    assert (context.recipe_dir / "src" / "new.py").read_text() == "fresh\n"
     iter_dir = Path(result.artifacts["iter_dir"])
-    assert (iter_dir / "backup" / "src" / "model.py").read_text() == "OLD"
-    assert not (iter_dir / "backup" / "src" / "new.py").exists()
     assert (iter_dir / "agent_output.txt").read_text() == output
     assert "OLD" in (iter_dir / "prompt.txt").read_text()
     meta = load_yaml(iter_dir / "result.yaml")
-    assert meta["skipped_not_allowed"] == ["evil/x.py"]
+    assert meta["written"] == ["src/model.py", "src/new.py"]
     assert meta["is_fix_attempt"] is False
     assert agent.request.task == "write_files"
     assert agent.request.objective == "objective"
     assert agent.request.knowledge == "KNOW"
     assert agent.artifact_dir == iter_dir
+
+
+def test_write_files_rejects_a_batch_with_one_denied_path_and_writes_nothing(
+    tmp_path,
+):
+    output = _modify("src/model.py", "OLD", "NEW") + _create("evil/x.py", "bad")
+    agent = _ScriptedAgent(_ok(output))
+    context = _write_context(tmp_path, agent, allowed_dirs=["src"])
+    (context.recipe_dir / "src").mkdir()
+    (context.recipe_dir / "src" / "model.py").write_text("OLD\n", encoding="utf-8")
+
+    result = WriteFilesStage().run(context)
+
+    assert result.status == "failure"
+    assert "nothing written" in result.message
+    assert (context.recipe_dir / "src" / "model.py").read_text() == "OLD\n"
+    assert not (context.recipe_dir / "evil").exists()
+
+
+def test_write_files_rejects_invalid_allowed_dirs(tmp_path):
+    agent = _ScriptedAgent(_ok(""))
+    context = _write_context(tmp_path, agent, allowed_dirs=["../outside"])
+
+    result = WriteFilesStage().run(context)
+
+    assert result.status == "failure"
+    assert agent.request is None
 
 
 def test_write_files_prompt_carries_reference_docs_and_previous_failure(

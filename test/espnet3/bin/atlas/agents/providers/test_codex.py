@@ -28,6 +28,7 @@ def _request(**changes):
         context_files={},
         allowed_actions=[],
         output_schema={},
+        write_access="unrestricted",
     )
     values.update(changes)
     return AgentRequest(**values)
@@ -285,3 +286,21 @@ def test_private_copy_failed_source_leaves_no_destination(tmp_path):
         _copy_private_file(tmp_path / "missing", destination)
     assert not destination.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_read_only_request_forces_read_only_sandbox_even_if_configured_wider():
+    """Fresh and resumed calls use a read-only sandbox, never the config's."""
+    provider = _provider(sandbox="danger-full-access")
+
+    fresh = _build(provider, _request(write_access="read_only"))
+    resumed = _build(provider, _request(write_access="read_only", resume_thread_id="t"))
+
+    assert fresh.argv[fresh.argv.index("--sandbox") + 1] == "read-only"
+    assert 'sandbox_mode="read-only"' in resumed.argv
+    assert "--dangerously-bypass-approvals-and-sandbox" not in resumed.argv
+
+
+def test_read_only_request_adds_sandbox_even_when_config_unset():
+    """An unset sandbox is not an escape hatch for a read-only request."""
+    inv = _build(_provider(sandbox=None), _request(write_access="read_only"))
+    assert inv.argv[inv.argv.index("--sandbox") + 1] == "read-only"

@@ -10,7 +10,7 @@ Inspect the supplied failure logs, resolved training configuration, base configu
 - Identify the root cause from evidence in the logs; do not guess when evidence is missing.
 - Make only changes needed to fix the failure. Avoid unrelated hyperparameter changes.
 - Return dotted training config patches when a config-only fix is appropriate. The caller validates allowed keys.
-- Source edits must follow the allowed directory and tool constraints in the request.
+- You are read-only. Return source edits in `patches` as `<file path="relative/path">git patch</file>` blocks (unified git diffs relative to the recipe root, inside `patch_allowed_dirs`; no renames, deletions, mode changes or binary files); use an empty string for none. An invalid or out-of-scope batch is rejected as a whole and nothing is written.
 - Set `should_retry` only when a concrete fix can be tried; otherwise explain why the trial should continue without retry.
 - Return exactly the structured fields requested by the caller.
 

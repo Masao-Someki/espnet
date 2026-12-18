@@ -315,6 +315,11 @@ class AgentRequest:
             agent avoids proposing the same change twice.
         resume_thread_id: Prior Codex/Claude thread id to resume, or
             ``None`` to start a new conversation.
+        write_access: ``"read_only"`` (default) runs the CLI with a read-only
+            sandbox or tool set, so any file change must come back as patches
+            that Python validates and applies; ``"unrestricted"`` leaves the
+            CLI's configured sandbox in place and is reserved for agents that
+            must run commands (job submission).
     """
 
     task: str
@@ -328,6 +333,7 @@ class AgentRequest:
     output_schema: dict[str, Any]
     inflight_patches: list[dict] = field(default_factory=list)
     resume_thread_id: str | None = None
+    write_access: str = "read_only"
 
 
 @dataclass

@@ -939,6 +939,8 @@ class AtlasGraphRuntime:
                 "submit or query only the supplied job(s)",
             ],
             output_schema=load_schema(f"job_{operation}"),
+            # Must run qsub/ps itself, so it cannot be a read-only agent.
+            write_access="unrestricted",
         )
         artifact_dir = (
             self.study_dir / "agent" / "submission" / f"{operation}_{uuid.uuid4().hex}"

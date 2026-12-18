@@ -7,6 +7,13 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 from espnet3.bin.atlas.core.models import AgentRequest, StageResult, Trial
+from espnet3.bin.atlas.core.patches import (
+    PATCH_INSTRUCTIONS,
+    PATCH_SCHEMA,
+    PatchError,
+    apply_optional_patches,
+    resolve_allowed_roots,
+)
 from espnet3.bin.atlas.core.utils import (
     read_optional,
     to_plain_data,
@@ -14,19 +21,39 @@ from espnet3.bin.atlas.core.utils import (
 )
 from espnet3.bin.atlas.stages.base import BaseStage
 
+IMPLEMENT_CODE_SKILL = "atlas_hyperparameter_search_implement_code"
 
-def build_reply_schema(node) -> dict:
+
+def resolve_write_scope(node, code_edit_config, recipe_dir, study_dir):
+    """Return ``(base, allowed_dirs)`` an agent may patch for ``node``, or ``None``.
+
+    ``implement_code`` is an implementation stage: it may patch the recipe
+    (default ``["."]``) or the narrower ``code_edit.allowed_dirs``. Any other
+    skill node that declares ``file_write`` may patch only the experiment (study)
+    directory. A node without ``file_write`` gets no write scope at all.
+    """
+    if node.skill == IMPLEMENT_CODE_SKILL:
+        allowed = list(getattr(code_edit_config, "allowed_dirs", None) or ["."])
+        return Path(recipe_dir), allowed
+    if "file_write" in (node.allowed_actions or []):
+        return Path(study_dir), ["."]
+    return None
+
+
+def build_reply_schema(node, writable: bool = False) -> dict:
     """Build the JSON Schema of a skill node's reply.
 
     The reply always has a ``status`` (one of the node's ``on`` keys, or
     ``terminal`` for a node with none) and a ``message``, plus the fields the
     graph declares under the node's ``output_schema``. Every field is required
-    and no other field is allowed, as constrained decoding needs.
+    and no other field is allowed, as constrained decoding needs. A node that may
+    change files also requires ``patches`` (see :data:`PATCH_SCHEMA`).
     """
     properties = {
         "status": {"type": "string", "enum": list(node.on) or ["terminal"]},
         "message": {"type": "string", "description": "short result description"},
         **node.output_schema,
+        **({"patches": PATCH_SCHEMA} if writable else {}),
     }
     return {
         "type": "object",
@@ -70,14 +97,18 @@ class SkillStage(BaseStage):
 
         trial = context.current_trial
         trial_dir = context.get_trial_dir() if trial else context.get_artifact_dir()
-        allowed_actions = list(node.allowed_actions or ["read_only"])
         code_edit_config = getattr(context.config.atlas, "code_edit", None)
-        if node.skill == "atlas_hyperparameter_search_implement_code" and not bool(
-            getattr(code_edit_config, "allow_pixi", False)
-        ):
-            allowed_actions = [
-                action for action in allowed_actions if action != "terminal"
-            ]
+        scope = resolve_write_scope(
+            node, code_edit_config, context.recipe_dir, context.study_dir
+        )
+        if scope is not None:
+            try:
+                resolve_allowed_roots(*scope)
+            except PatchError as exc:
+                return StageResult(status="failure", message=str(exc))
+        # The agent itself is always read-only; file changes come back as
+        # patches that Python validates and applies.
+        allowed_actions = ["read_only"] + (["patch_output"] if scope else [])
         trials_csv = context.study_dir / "trials.csv"
         objective = read_optional(context.study_dir / "program.md")
         request = AgentRequest(
@@ -102,9 +133,18 @@ class SkillStage(BaseStage):
                     indent=2,
                 ),
                 "stop_after_trial": str(context.scheduler.should_stop()).lower(),
+                **(
+                    {
+                        "patch_output_instructions": PATCH_INSTRUCTIONS,
+                        "patch_root": str(scope[0]),
+                        "patch_allowed_dirs": json.dumps(scope[1]),
+                    }
+                    if scope
+                    else {}
+                ),
             },
             allowed_actions=allowed_actions,
-            output_schema=build_reply_schema(node),
+            output_schema=build_reply_schema(node, writable=scope is not None),
             resume_thread_id=trial.codex_thread_id if trial else None,
         )
         artifact_dir = trial_dir / node.skill if trial else trial_dir
@@ -134,6 +174,15 @@ class SkillStage(BaseStage):
         result = dict(response.structured or {})
         status = result.pop("status")
         message = result.pop("message")
+        patches = result.pop("patches", "") if scope else ""
+        if scope:
+            try:
+                result["files_written"] = apply_optional_patches(*scope, patches)
+            except PatchError as exc:
+                return StageResult(
+                    status="failure",
+                    message=f"Rejected agent patches (nothing written): {exc}",
+                )
         trial_updates = {key: result[key] for key in node.trial_update_keys}
         if trial is not None:
             if response.thread_id:

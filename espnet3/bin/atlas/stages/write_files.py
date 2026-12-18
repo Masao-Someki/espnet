@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
-import shutil
 from pathlib import Path
 
 from espnet3.bin.atlas.core.models import AgentRequest, StageResult
+from espnet3.bin.atlas.core.patches import (
+    PatchError,
+    apply_patch_batch,
+    resolve_allowed_roots,
+)
 from espnet3.bin.atlas.core.utils import get_utc_now, save_yaml
 from espnet3.bin.atlas.stages.base import BaseStage
 
@@ -34,22 +38,6 @@ def parse_file_blocks(text: str) -> list[tuple[str, str]]:
     return [
         (m.group("path"), m.group("content")) for m in _FILE_BLOCK_RE.finditer(text)
     ]
-
-
-def _is_allowed(
-    rel_path: str, allowed_dirs: list[str], recipe_dir: Path | None = None
-) -> bool:
-    """Whether ``rel_path`` resolves inside one of ``allowed_dirs``."""
-    p = Path(rel_path)
-    if p.is_absolute():
-        return False
-    root = (recipe_dir if recipe_dir is not None else Path(".")).resolve()
-    dest = (root / p).resolve()
-    for d in allowed_dirs:
-        allowed_root = (root / d).resolve()
-        if dest == allowed_root or dest.is_relative_to(allowed_root):
-            return True
-    return False
 
 
 def _read_files(recipe_dir: Path, allowed_dirs: list[str]) -> str:
@@ -220,15 +208,23 @@ def _build_prompt(
         "",
         "## Instructions",
         "",
-        "Output BOTH implementation files AND unit tests using "
-        '<file path="..."> blocks.',
+        "You are read-only. Output BOTH implementation files AND unit tests as "
+        'git patches in <file path="..."> blocks.',
         f"Allowed directories (relative to recipe root):\n{allowed_str}",
         "",
-        "Format each file as:",
+        "Format each file as one unified git diff (use --- /dev/null for a new "
+        "file; no renames, deletions or mode changes):",
         "",
         '    <file path="src/model.py">',
-        "    # complete file contents — not a diff",
+        "    --- /dev/null",
+        "    +++ b/src/model.py",
+        "    @@ -0,0 +1,2 @@",
+        "    +import torch",
+        "    +class MyModel: ...",
         "    </file>",
+        "",
+        "The whole batch is rejected and nothing is written if any path is "
+        "invalid or outside the allowed directories.",
         "",
         "Requirements for unit tests:",
         "- Use actual torch.Tensor inputs (e.g. torch.randn(...)) — no mocks.",
@@ -246,7 +242,7 @@ def _build_prompt(
         "(ESPnet3 instantiates the model directly via Hydra).",
         "",
         "General rules:",
-        "- Output COMPLETE file contents, not diffs.",
+        "- Output valid git patches that apply to the current files above.",
         "- Only write files inside the allowed directories.",
         "- After all <file> blocks, write a one-line summary.",
     ]
@@ -256,6 +252,16 @@ def _build_prompt(
         )
 
     return "\n".join(sections)
+
+
+def _only_file_blocks(text: str) -> str:
+    """Keep the ``<file>`` blocks of ``text``, dropping the closing summary line.
+
+    Anything between blocks is still passed through, so stray text there is
+    rejected by the strict batch parser.
+    """
+    last = text.rfind("</file>")
+    return text[: last + len("</file>")] if last >= 0 else text
 
 
 class WriteFilesStage(BaseStage):
@@ -299,16 +305,21 @@ class WriteFilesStage(BaseStage):
         assert trial is not None
 
         code_edit_cfg = getattr(context.config.atlas, "code_edit", None)
-        allowed_dirs: list[str] = list(getattr(code_edit_cfg, "allowed_dirs", []) or [])
+        # Implementation stage: recipe-only unless code_edit.allowed_dirs narrows it.
+        allowed_dirs: list[str] = list(
+            getattr(code_edit_cfg, "allowed_dirs", None) or ["."]
+        )
         reference_files: list[str] = list(
             getattr(code_edit_cfg, "reference_files", []) or []
         )
         doc_urls: list[str] = list(getattr(code_edit_cfg, "doc_urls", []) or [])
 
-        if not allowed_dirs:
+        try:
+            resolve_allowed_roots(context.recipe_dir, allowed_dirs)
+        except PatchError as exc:
             return StageResult(
-                status="success",
-                message="code_edit.allowed_dirs not configured — skipping write_files",
+                status="failure",
+                message=f"write_files: invalid code_edit.allowed_dirs: {exc}",
                 payload={"trial_id": trial.trial_id},
             )
 
@@ -349,7 +360,7 @@ class WriteFilesStage(BaseStage):
             trial_history_csv="",
             latest_metrics={},
             context_files={},
-            allowed_actions=["file_write"],
+            allowed_actions=["read_only", "patch_output"],
             output_schema={},
             resume_thread_id=trial.codex_thread_id or None,
         )
@@ -366,35 +377,25 @@ class WriteFilesStage(BaseStage):
         raw_output = response.content or ""
         (iter_dir / "agent_output.txt").write_text(raw_output, encoding="utf-8")
 
-        file_blocks = parse_file_blocks(raw_output)
-        if not file_blocks:
+        if not parse_file_blocks(raw_output):
             return StageResult(
                 status="success",
                 message="Agent produced no <file> blocks — no files written",
                 payload={"trial_id": trial.trial_id},
             )
 
-        written: list[str] = []
+        try:
+            written = apply_patch_batch(
+                context.recipe_dir, allowed_dirs, _only_file_blocks(raw_output)
+            )
+        except PatchError as exc:
+            context.logger.warning("write_files: batch rejected: %s", exc)
+            return StageResult(
+                status="failure",
+                message=f"write_files: patches rejected, nothing written: {exc}",
+                payload={"trial_id": trial.trial_id},
+            )
         skipped: list[str] = []
-        backup_dir = iter_dir / "backup"
-
-        recipe_root = context.recipe_dir.resolve()
-        for rel_path, content in file_blocks:
-            if not _is_allowed(rel_path, allowed_dirs, recipe_dir=recipe_root):
-                skipped.append(rel_path)
-                continue
-            full_path = (recipe_root / rel_path).resolve()
-            if full_path.is_dir():
-                skipped.append(rel_path)
-                continue
-            normalized_rel = full_path.relative_to(recipe_root)
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            if full_path.exists():
-                backup_path = backup_dir / normalized_rel
-                backup_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(full_path, backup_path)
-            full_path.write_text(content, encoding="utf-8")
-            written.append(str(normalized_rel))
 
         save_yaml(
             iter_dir / "result.yaml",
@@ -408,11 +409,6 @@ class WriteFilesStage(BaseStage):
                 "timestamp": get_utc_now(),
             },
         )
-
-        if skipped:
-            context.logger.warning(
-                "write_files: skipped %s (not in allowed_dirs)", skipped
-            )
 
         return StageResult(
             status="success",

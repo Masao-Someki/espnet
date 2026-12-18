@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from types import SimpleNamespace
 
@@ -109,6 +110,13 @@ def _debug_reply(training=(), inference=(), **extra):
     structured.update(extra)
     return AgentResponse(
         status="success", message="ok", content="", structured=structured
+    )
+
+
+def _modify_patch(path, old, new):
+    return (
+        f'<file path="{path}">\n--- a/{path}\n+++ b/{path}\n'
+        f"@@ -1 +1 @@\n-{old}\n+{new}\n</file>\n"
     )
 
 
@@ -319,7 +327,9 @@ def test_debug_trial_applies_an_inference_patch_and_strips_runtime_keys(env):
 def test_debug_trial_invalidates_every_stage_after_a_code_fix(env):
     """Treat a source edit as invalidating all recorded stages."""
     trial_dir = env.study_dir / "trials" / "trial_000001"
-    reply = _debug_reply(files_modified=["src/model.py"])
+    (env.recipe / "src").mkdir()
+    (env.recipe / "src" / "model.py").write_text("OLD\n")
+    reply = _debug_reply(patches=_modify_patch("src/model.py", "OLD", "NEW"))
     context = _proposed_context(env, _FakeAgent(reply))
     for stage in ("train", "infer"):
         _set_stage_status(trial_dir, stage, "completed", "a1")
@@ -353,7 +363,10 @@ def test_debug_trial_request_includes_attempt_logs_and_respects_code_edit(env):
     assert request.context_files["attempt_stdout"].endswith(
         "attempts/attempt_000002/stdout.log"
     )
-    assert request.allowed_actions == ["file_write"]
+    assert request.allowed_actions == ["read_only", "patch_output"]
+    assert request.write_access == "read_only"
+    assert "patches" in request.output_schema["required"]
+    assert json.loads(request.context_files["patch_allowed_dirs"]) == ["src"]
     assert request.knowledge == "KP"
     assert request.trial_history_csv == "h\n"
 
@@ -372,3 +385,57 @@ def test_debug_trial_filters_training_patch_by_search_space(env):
     assert result.next_node == "run_trial"
     assert "Debug found no fix" in result.message
     assert env.state.get_trial("trial_000001").config_patch["optimizer.lr"] == 0.001
+
+
+def test_debug_trial_defaults_to_recipe_only_and_applies_patches(env):
+    """With no code_edit config the whole recipe is writable, nothing else."""
+    (env.recipe / "src").mkdir()
+    (env.recipe / "src" / "a.py").write_text("OLD\n")
+    (env.recipe / "src" / "b.py").write_text("OLD\n")
+    reply = _debug_reply(
+        patches=_modify_patch("src/a.py", "OLD", "A")
+        + _modify_patch("src/b.py", "OLD", "B")
+    )
+    context = _proposed_context(env, _FakeAgent(reply))
+
+    result = DebugTrialStage().run(context)
+
+    assert result.status == "success"
+    assert (env.recipe / "src" / "a.py").read_text() == "A\n"
+    assert (env.recipe / "src" / "b.py").read_text() == "B\n"
+    request = context.agent.requests[0][0]
+    assert json.loads(request.context_files["patch_allowed_dirs"]) == ["."]
+
+
+def test_debug_trial_rejects_out_of_scope_batch_without_partial_writes(env):
+    """One path outside the narrower allowlist rejects the whole batch."""
+    (env.recipe / "src").mkdir()
+    (env.recipe / "src" / "a.py").write_text("OLD\n")
+    (env.recipe / "conf" / "extra.yaml").write_text("OLD\n")
+    reply = _debug_reply(
+        patches=_modify_patch("src/a.py", "OLD", "A")
+        + _modify_patch("conf/extra.yaml", "OLD", "X")
+    )
+    context = _proposed_context(
+        env, _FakeAgent(reply), atlas={"code_edit": {"allowed_dirs": ["src"]}}
+    )
+
+    result = DebugTrialStage().run(context)
+
+    assert result.status == "continue"
+    assert "nothing written" in result.message
+    assert (env.recipe / "src" / "a.py").read_text() == "OLD\n"
+    assert (env.recipe / "conf" / "extra.yaml").read_text() == "OLD\n"
+
+
+@pytest.mark.parametrize("path", ["/etc/passwd", "../outside.py", "src/../../x.py"])
+def test_debug_trial_rejects_absolute_and_traversal_patch_paths(env, path):
+    context = _proposed_context(
+        env,
+        _FakeAgent(_debug_reply(patches=_modify_patch(path, "a", "b"))),
+        atlas={"code_edit": {"allowed_dirs": ["src"]}},
+    )
+
+    result = DebugTrialStage().run(context)
+
+    assert "nothing written" in result.message
