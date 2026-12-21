@@ -12,8 +12,10 @@
 # Deviations to check when comparing with the E-Branchformer baseline:
 # - the optimizer is Adam with a lower peak LR (icefall uses ScaledAdam, which
 #   ESPnet3 does not provide);
-# - the Zipformer encoder omits icefall's Balancer/Whiten gradient regularizers
-#   and batch-count schedules (see espnet2/asr/encoder/zipformer_encoder.py).
+# - the Zipformer encoder is a line-for-line port of icefall's (including
+#   Balancer/Whiten and the batch-count schedules); `batch_count_scale` below maps
+#   ESPnet's per-GPU batch counter to icefall's (see
+#   espnet2/asr/encoder/zipformer_encoder.py).
 #
 # Note:
 # This configuration inherits `num_device: 1` from the TEMPLATE config; it is
@@ -91,7 +93,9 @@ model:
     value_head_dim: 12
     cnn_module_kernel: [31, 31, 15, 15, 15, 31]
     pos_dim: 48
-    dropout_rate: 0.1
+    # icefall advances its schedules by batch_idx * max_duration * world_size / 600
+    # (seconds of audio); a minibatch here is about 475 s on 1 GPU.
+    batch_count_scale: 0.79
 
   decoder: transformer
   decoder_conf:
