@@ -1,9 +1,13 @@
 import pytest
 from omegaconf import OmegaConf
 
+from espnet2.bin.asr_inference import Speech2Text as ESPnet2Speech2Text
+from espnet2.tasks.asr import ASRTask as ESPnet2ASRTask
 from espnet3.systems.base.inference import infer
 from espnet3.systems.base.inference_provider import InferenceProvider
 from espnet3.systems.base.inference_runner import InferenceRunner
+from espnet3.systems.esp2_asr.inference import Speech2Text
+from espnet3.systems.esp2_asr.task import ASRTask
 
 
 def _output_fn(*, data, model_output, idx):
@@ -457,3 +461,9 @@ def test_native_asr_recipe_writes_the_backends_text(tmp_path, batch_size):
         cause = cause.__cause__
     assert isinstance(cause, FileNotFoundError)
     assert cause.filename == str(checkpoint)
+
+
+def test_speech2text_rebuilds_models_with_the_espnet3_task():
+    assert issubclass(Speech2Text, ESPnet2Speech2Text)
+    assert Speech2Text.task_class is ASRTask
+    assert ESPnet2Speech2Text.task_class is ESPnet2ASRTask

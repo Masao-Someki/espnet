@@ -2,8 +2,30 @@
 
 from __future__ import annotations
 
+from espnet2.bin.asr_inference import Speech2Text as _ESPnet2Speech2Text
 from espnet3.contract.kinds.audio import Audio
 from espnet3.systems.base.inference_runner import InferenceRunner
+from espnet3.systems.esp2_asr.task import ASRTask
+
+
+class Speech2Text(_ESPnet2Speech2Text):
+    """ESPnet2 ``Speech2Text`` that rebuilds the model with the ESPnet3 ASR task.
+
+    Use it for models that only the ESPnet3 task registers, such as the
+    ``zipformer`` encoder. It takes the same arguments as the ESPnet2 class.
+
+    Args:
+        *args: Positional arguments of the ESPnet2 class.
+        **kwargs: Keyword arguments of the ESPnet2 class.
+
+    Returns:
+        A callable that decodes a waveform into n-best hypotheses.
+
+    Examples:
+        >>> model = Speech2Text("exp/config.yaml", "exp/model.pth")  # doctest: +SKIP
+    """
+
+    task_class = ASRTask
 
 
 class ASRInferenceRunner(InferenceRunner):

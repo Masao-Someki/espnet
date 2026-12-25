@@ -90,6 +90,9 @@ class Speech2Text:
 
     """
 
+    #: Task that rebuilds the ASR model; a subclass can select another one.
+    task_class = ASRTask
+
     @typechecked
     def __init__(
         self,
@@ -143,7 +146,7 @@ class Speech2Text:
             except ImportError:
                 raise RuntimeError("Please install espnet['st']")
         else:
-            task = ASRTask
+            task = self.task_class
 
         qconfig_spec = set([getattr(torch.nn, q) for q in quantize_modules])
         quantize_dtype: torch.dtype = getattr(torch, quantize_dtype)
