@@ -103,6 +103,7 @@ dependencies = [
 Homepage = "http://github.com/espnet/espnet"
 
 [project.scripts]
+asr-compare = "espnet3.cli.p_value_asr.command:main"
 espnet = "espnet2.bin.cli:main"
 espnet-mcp = "espnet2.bin.mcp_server:main"
 espnet3 = "espnet3.bin.main:main"
